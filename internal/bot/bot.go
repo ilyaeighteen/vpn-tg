@@ -253,7 +253,7 @@ func (b *Bot) sendClientLinks(chatID int64, userID int64, email string) {
 		b.sendMainMenu(chatID, "Не удалось получить ссылки клиента: "+err.Error())
 		return
 	}
-	if len(result.Links) == 0 {
+	if len(result.Links) == 0 && result.SubscriptionURL == "" {
 		b.send(chatID, "Для клиента "+result.Email+" ссылки не найдены", clientsKeyboard(nil))
 		return
 	}
@@ -300,7 +300,7 @@ func (b *Bot) deleteClient(chatID int64, userID int64, email string) {
 		return
 	}
 
-	b.send(chatID, "Клиент удален: "+email, mainKeyboard())
+	b.send(chatID, "Клиент удален из inbound #"+strconv.Itoa(b.inboundID)+": "+email, mainKeyboard())
 }
 
 func (b *Bot) addAdmin(chatID int64, userID int64, rawID string) {

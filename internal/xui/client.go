@@ -63,8 +63,8 @@ type apiResponse struct {
 }
 
 type inbound struct {
-	ID       int    `json:"id"`
-	Settings string `json:"settings"`
+	ID       int             `json:"id"`
+	Settings json.RawMessage `json:"settings"`
 }
 
 type inboundSettings struct {
@@ -79,12 +79,36 @@ type inboundClient struct {
 	TotalGB    int64  `json:"totalGB"`
 	ExpiryTime int64  `json:"expiryTime"`
 	Enable     bool   `json:"enable"`
-	TgID       string `json:"tgId"`
+	TgID       any    `json:"tgId"`
 	SubID      string `json:"subId"`
 	Reset      int    `json:"reset"`
 }
 
+// modernClient uses a numeric database ID, distinct from the protocol UUID.
+type modernClient struct {
+	ID         int64  `json:"id"`
+	UUID       string `json:"uuid"`
+	Email      string `json:"email"`
+	SubID      string `json:"subId"`
+	InboundIDs []int  `json:"inboundIds"`
+}
+
+type httpError struct {
+	StatusCode int
+	Path       string
+}
+
+func (e *httpError) Error() string {
+	return fmt.Sprintf("3x-ui returned HTTP %d from %s", e.StatusCode, e.Path)
+}
+
+func endpointUnavailable(err error) bool {
+	var status *httpError
+	return errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || status.StatusCode == http.StatusMethodNotAllowed)
+}
+
 func NewClient(cfg Config) *Client {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	timeout := cfg.HTTPTimeout
 	if timeout == 0 {
 		timeout = 15 * time.Second
@@ -107,6 +131,20 @@ func (c *Client) AddClient(ctx context.Context, inboundID int, email string) (Ad
 		inboundID = c.cfg.InboundID
 	}
 
+	if inboundID <= 0 {
+		return AddClientResult{}, errors.New("inbound id must be greater than 0")
+	}
+	// Detect the API with a read before attempting a write. Never retry a
+	// failed mutation against another API: the first may already have applied.
+	rows, modern, err := c.listModern(ctx)
+	if err != nil {
+		return AddClientResult{}, err
+	}
+	for _, row := range rows {
+		if strings.EqualFold(row.Email, email) {
+			return AddClientResult{}, fmt.Errorf("client already exists: %s", email)
+		}
+	}
 	uuid, err := newUUID()
 	if err != nil {
 		return AddClientResult{}, err
@@ -125,6 +163,23 @@ func (c *Client) AddClient(ctx context.Context, inboundID int, email string) (Ad
 		Reset:      0,
 	}
 
+	if client.SubID == "" {
+		return AddClientResult{}, errors.New("generate subscription id failed")
+	}
+	if modern {
+		client.TgID = int64(0)
+		resp, err := c.postJSON(ctx, "/panel/api/clients/add", struct {
+			Client     inboundClient `json:"client"`
+			InboundIDs []int         `json:"inboundIds"`
+		}{client, []int{inboundID}})
+		if err != nil {
+			return AddClientResult{}, err
+		}
+		if err := mutationError(resp, "add client"); err != nil {
+			return AddClientResult{}, err
+		}
+		return AddClientResult{Email: email, UUID: uuid}, nil
+	}
 	settings, err := json.Marshal(map[string][]inboundClient{"clients": []inboundClient{client}})
 	if err != nil {
 		return AddClientResult{}, err
@@ -150,6 +205,53 @@ func (c *Client) ListClients(ctx context.Context, inboundID int) ([]PanelClient,
 		inboundID = c.cfg.InboundID
 	}
 
+	if inboundID <= 0 {
+		return nil, errors.New("inbound id must be greater than 0")
+	}
+	rows, modern, err := c.listModern(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if modern {
+		clients := make([]PanelClient, 0, len(rows))
+		for _, row := range rows {
+			if containsInbound(row.InboundIDs, inboundID) {
+				clients = append(clients, PanelClient{Email: row.Email, ID: strconv.FormatInt(row.ID, 10), SubID: row.SubID})
+			}
+		}
+		return clients, nil
+	}
+	return c.listLegacy(ctx, inboundID)
+}
+
+func containsInbound(ids []int, id int) bool {
+	for _, candidate := range ids {
+		if candidate == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) listModern(ctx context.Context) ([]modernClient, bool, error) {
+	resp, err := c.get(ctx, "/panel/api/clients/list")
+	if endpointUnavailable(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !resp.Success {
+		return nil, true, fmt.Errorf("3x-ui list clients failed: %s", resp.Msg)
+	}
+	var rows []modernClient
+	if err := json.Unmarshal(resp.Obj, &rows); err != nil {
+		return nil, true, fmt.Errorf("decode clients: %w", err)
+	}
+	return rows, true, nil
+}
+
+func (c *Client) listLegacy(ctx context.Context, inboundID int) ([]PanelClient, error) {
 	resp, err := c.get(ctx, "/panel/api/inbounds/get/"+strconv.Itoa(inboundID))
 	if err != nil {
 		return nil, err
@@ -164,8 +266,19 @@ func (c *Client) ListClients(ctx context.Context, inboundID int) ([]PanelClient,
 	}
 
 	var settings inboundSettings
-	if strings.TrimSpace(item.Settings) != "" {
-		if err := json.Unmarshal([]byte(item.Settings), &settings); err != nil {
+	raw := bytes.TrimSpace(item.Settings)
+	if len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		if raw[0] == '"' {
+			var encoded string
+			if err := json.Unmarshal(raw, &encoded); err != nil {
+				return nil, fmt.Errorf("decode inbound settings: %w", err)
+			}
+			raw = []byte(encoded)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return []PanelClient{}, nil
+		}
+		if err := json.Unmarshal(raw, &settings); err != nil {
 			return nil, fmt.Errorf("decode inbound settings: %w", err)
 		}
 	}
@@ -208,6 +321,27 @@ func (c *Client) DeleteClientByEmail(ctx context.Context, inboundID int, email s
 		inboundID = c.cfg.InboundID
 	}
 
+	if inboundID <= 0 {
+		return errors.New("inbound id must be greater than 0")
+	}
+	rows, modern, err := c.listModern(ctx)
+	if err != nil {
+		return err
+	}
+	if modern {
+		for _, row := range rows {
+			if row.Email == email && containsInbound(row.InboundIDs, inboundID) {
+				// Detach only the configured inbound. Global /clients/del would
+				// also remove this client's other inbounds and external configs.
+				resp, err := c.postJSON(ctx, "/panel/api/clients/"+url.PathEscape(email)+"/detach", map[string][]int{"inboundIds": {inboundID}})
+				if err != nil {
+					return err
+				}
+				return mutationError(resp, "detach client")
+			}
+		}
+		return fmt.Errorf("client not found in inbound %d: %s", inboundID, email)
+	}
 	path := "/panel/api/inbounds/" + strconv.Itoa(inboundID) + "/delClientByEmail/" + url.PathEscape(email)
 	resp, err := c.postForm(ctx, path, url.Values{})
 	if err != nil {
@@ -228,7 +362,36 @@ func (c *Client) GetClientLinks(ctx context.Context, inboundID int, email string
 		inboundID = c.cfg.InboundID
 	}
 
+	if inboundID <= 0 {
+		return ClientLinksResult{}, errors.New("inbound id must be greater than 0")
+	}
+	rows, modern, err := c.listModern(ctx)
+	if err != nil {
+		return ClientLinksResult{}, err
+	}
+	var client PanelClient
+	if modern {
+		found := false
+		for _, row := range rows {
+			if row.Email == email && containsInbound(row.InboundIDs, inboundID) {
+				client = PanelClient{Email: row.Email, SubID: row.SubID}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ClientLinksResult{}, fmt.Errorf("client not found in inbound %d: %s", inboundID, email)
+		}
+	} else {
+		client, err = c.findClientByEmail(ctx, inboundID, email)
+		if err != nil {
+			return ClientLinksResult{}, err
+		}
+	}
 	path := "/panel/api/inbounds/getClientLinks/" + strconv.Itoa(inboundID) + "/" + url.PathEscape(email)
+	if modern {
+		path = "/panel/api/clients/links/" + url.PathEscape(email)
+	}
 	resp, err := c.get(ctx, path)
 	if err != nil {
 		return ClientLinksResult{}, err
@@ -242,10 +405,7 @@ func (c *Client) GetClientLinks(ctx context.Context, inboundID int, email string
 		return ClientLinksResult{}, fmt.Errorf("decode client links: %w", err)
 	}
 
-	subscriptionURL := ""
-	if client, err := c.findClientByEmail(ctx, inboundID, email); err == nil {
-		subscriptionURL = c.subscriptionURL(client.SubID)
-	}
+	subscriptionURL := c.subscriptionURL(client.SubID)
 
 	return ClientLinksResult{Email: email, SubscriptionURL: subscriptionURL, Links: links}, nil
 }
@@ -275,6 +435,41 @@ func (c *Client) subscriptionURL(subID string) string {
 		return strings.ReplaceAll(template, ":subid", escapedSubID)
 	}
 	return strings.TrimRight(template, "/") + "/" + escapedSubID
+}
+
+// A saved change can still be waiting for a remote node. Surface that state
+// instead of telling Telegram that access has already changed everywhere.
+func mutationError(resp apiResponse, operation string) error {
+	if !resp.Success {
+		return fmt.Errorf("3x-ui %s failed: %s", operation, resp.Msg)
+	}
+	var state struct {
+		NodePending bool `json:"nodePending"`
+	}
+	if len(resp.Obj) > 0 {
+		if err := json.Unmarshal(resp.Obj, &state); err != nil {
+			return fmt.Errorf("decode %s result: %w", operation, err)
+		}
+	}
+	if state.NodePending {
+		return fmt.Errorf("3x-ui %s saved, but node synchronization is pending; check the panel before retrying", operation)
+	}
+	return nil
+}
+
+func (c *Client) postJSON(ctx context.Context, path string, payload any) (apiResponse, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return apiResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return apiResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIToken)
+	return c.do(req, path)
 }
 
 func (c *Client) get(ctx context.Context, path string) (apiResponse, error) {
@@ -309,14 +504,18 @@ func (c *Client) do(req *http.Request, path string) (apiResponse, error) {
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(res.Body, 2*1024*1024))
+	const maxResponseBytes = 16 * 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if err != nil {
 		return apiResponse{}, err
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return apiResponse{}, fmt.Errorf("3x-ui returned HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
+		return apiResponse{}, &httpError{StatusCode: res.StatusCode, Path: path}
 	}
 
+	if len(body) > maxResponseBytes {
+		return apiResponse{}, errors.New("3x-ui response exceeds 16 MiB")
+	}
 	contentType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if contentType != "" && contentType != "application/json" && !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
 		return apiResponse{}, fmt.Errorf("3x-ui returned non-json response from %s", path)
